@@ -1,0 +1,47 @@
+[package]
+name = "alpine-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp","proto-ipv6","socket-udp"] }
+
+tokio = {version="1",features=["full"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+shadowsocks = {version="1.23", default-features=false, features=["aead-cipher"]}
+tokio-rustls = {version="0.26",default-features=false,features=["aws_lc_rs","tls12"]}
+webpki-roots="1"
+sha2="0.10"
+ipnet = "2"
+hickory-resolver = { version = "0.24", features = ["dns-over-https-rustls","webpki-roots"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", features = ["sink"] }
+uuid = { version = "1", features = ["serde"] }
+h2="0.3"
+http="0.2"
+marmo-proto="=0.0.4"
+marmo-net="=0.0.4"
+getrandom="0.3"
+prost="0.14"
+quinn = { version="0.11", default-features=false, features=["runtime-tokio","rustls-aws-lc-rs"] }
+h3="0.0.8"
+h3-quinn="0.0.10"
+http1={package="http",version="1"}
+base64="0.22"
+meowz-proxy={version="=1.4.2",default-features=false,features=["vless-vision","mux"]}
+meowz-common="=1.4.2"
+meowz-transport={version="=1.4.2",default-features=false,features=["reality"]}
+hex="0.4"
+[dev-dependencies]
+x25519-dalek={version="3",features=["static_secrets"]}
+rustls21={package="rustls",version="0.21"}
+rcgen="0.13"
+
+[[bin]]
+name="alpine"
+path="src/main.rs"
+
+[lib]
+crate-type = ["rlib", "staticlib"]

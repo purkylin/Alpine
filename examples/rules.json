@@ -1,0 +1,21 @@
+{
+  "listen": "127.0.0.1:1080",
+  "outbounds": {
+    "local": { "type": "direct" },
+    "deny": { "type": "reject" }
+  },
+  "geoip": { "loopback": ["127.0.0.0/8", "::1/128"] },
+  "geosite": { "blocked": ["blocked.example"] },
+  "rules": [
+    "DOMAIN,allowed.blocked.example,local",
+    "GEOSITE,blocked,deny",
+    "DOMAIN-SUFFIX,example.org,deny",
+    "DOMAIN-KEYWORD,tracker,deny",
+    "GEOIP,loopback,local",
+    "IP-CIDR,192.0.2.0/24,deny",
+    "IP-CIDR6,2001:db8::/32,deny",
+    "DST-PORT,25,deny",
+    "NETWORK,udp,deny",
+    "FINAL,local"
+  ]
+}

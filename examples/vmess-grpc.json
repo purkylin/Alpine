@@ -1,0 +1,18 @@
+{
+  "listen": "127.0.0.1:1080",
+  "outbound": {
+    "type": "vmess",
+    "server": "edge.example:443",
+    "uuid": "00010203-0405-4607-8809-0a0b0c0d0e0f",
+    "alter_id": 0,
+    "security": "aes-128-gcm",
+    "tls": true,
+    "server_name": "edge.example",
+    "transport": {
+      "type": "grpc",
+      "service_name": "bridge",
+      "authority": "rpc.example",
+      "multi": false
+    }
+  }
+}

@@ -1,0 +1,9 @@
+/target/
+/Artifacts/
+/.build/
+/.swiftpm/
+
+# Local macOS and profiling files
+.DS_Store
+xcuserdata/
+/memory.txt
