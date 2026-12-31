@@ -78,7 +78,25 @@ cargo test --locked
 cargo run --locked --bin alpine -- examples/direct.json
 ```
 
-## Publish a release
+## Publish from a Mac
+
+With the build tools above, Git push access, and an authenticated rclone
+remote named `r2:`, run the following from a clean checkout.
+
+```sh
+./scripts/release.sh 1.0.0
+```
+
+Choose an unused version. The script builds the current commit in a temporary
+worktree and reuses a separate Cargo cache. It uploads the archive to
+`r2:storage/alpine/<version>/` and verifies the download from
+`https://cdn.9228.eu/alpine/<version>/AlpineFFI.xcframework.zip` before
+pushing a single SwiftPM tag. The local manifest and branch stay unchanged.
+If the final push fails, retry the printed Git command without rebuilding.
+
+## Publish with GitHub Actions
+
+Use this alternative with a fresh version if you prefer GitHub Releases for hosting.
 
 Open [Release Alpine](https://github.com/purkylin/Alpine/actions/workflows/release.yml)
 and click **Run workflow**. Select the branch, enter an unused version such

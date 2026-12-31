@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version="${1:?missing version}"
-repository="${2:?missing owner/repo}"
+base_url="${ALPINE_RELEASE_BASE_URL:-https://github.com/${2:?missing owner/repo}/releases/download}"
 archive=Artifacts/AlpineFFI.xcframework.zip
 test ! -e "$archive"
 for platform in ios-arm64 ios-arm64-simulator macos-arm64; do
@@ -16,16 +16,16 @@ swift build -c release
 (cd Artifacts && zip -Xqr9 AlpineFFI.xcframework.zip AlpineFFI.xcframework -x '*/.DS_Store')
 du -h "$archive"
 checksum=$(swift package compute-checksum "$archive")
-python3 - "$version" "$repository" "$checksum" <<'PY'
+python3 - "$version" "$base_url" "$checksum" <<'PY'
 from pathlib import Path
 import sys
-version, repo, checksum = sys.argv[1:]
+version, base_url, checksum = sys.argv[1:]
 manifest = Path("Package.swift")
 source = manifest.read_text()
 local = 'path: "Artifacts/AlpineFFI.xcframework"'
 if source.count(local) != 1:
     sys.exit("Expected one local AlpineFFI binary target")
-url = f"https://github.com/{repo}/releases/download/{version}/AlpineFFI.xcframework.zip"
+url = f"{base_url}/{version}/AlpineFFI.xcframework.zip"
 manifest.write_text(source.replace(local, f'url: "{url}", checksum: "{checksum}"'))
 PY
 swift package dump-package >/dev/null
