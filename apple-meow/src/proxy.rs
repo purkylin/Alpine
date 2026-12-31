@@ -6,18 +6,38 @@ use meow_common::{ConnType, Metadata, Network};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
+#[path = "https.rs"]
+pub(crate) mod https;
+#[path = "rewrite.rs"]
+pub(crate) mod rewrite;
+#[path = "route_names.rs"]
+mod route_names;
+
+fn valid_domain(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|l| (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+}
+
 pub struct Engine(
     meow_tunnel::Tunnel,
     Option<std::net::IpAddr>,
     std::collections::HashSet<String>,
     Option<Vec<u16>>,
     bool, // Inspect untagged TCP only when global rules need a host.
+    Vec<rewrite::Compiled>,
+    Option<https::Https>,
+    Option<(std::net::IpAddr, route_names::Names)>,
 );
 impl Engine {
     pub fn configured(cfg: Settings) -> anyhow::Result<Self> {
         let mut ss = std::collections::HashSet::new();
         let mut sniff = None;
         let mut global_sniff = false;
+        let mut loader = crate::geo::Loader::default();
+        let mut geo = Vec::new();
         let yaml = match &cfg.outbound {
             Outbound::Apps {
                 proxies,
@@ -44,19 +64,23 @@ impl Engine {
                         Action::Proxy => "upstream",
                         Action::Reject => "REJECT",
                     };
+                    if matches!(rule.kind.as_str(), "GEOIP" | "GEOSITE") {
+                        let site = rule.kind == "GEOSITE";
+                        global_sniff |= site;
+                        let path = rule
+                            .geo_path
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("missing Geo file"))?;
+                        geo.push((routes.len(), loader.rule(path, site, &rule.cidr, action)?));
+                        continue;
+                    }
                     if rule.kind == "MATCH" {
                         routes.push(format!("MATCH,{action}"));
                         break;
                     }
                     if matches!(rule.kind.as_str(), "DOMAIN" | "DOMAIN-SUFFIX") {
                         let host = &rule.cidr;
-                        anyhow::ensure!(
-                            host.len() <= 253
-                                && host.split('.').all(|l| (1..=63).contains(&l.len())
-                                    && !l.starts_with('-')
-                                    && !l.ends_with('-')
-                                    && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
-                        );
+                        anyhow::ensure!(valid_domain(host));
                         global_sniff = true;
                         routes.push(format!("{},{host},{action}", rule.kind));
                         continue;
@@ -83,7 +107,7 @@ impl Engine {
                 };
                 anyhow::ensure!(matches!(
                     proxy["type"].as_str(),
-                    Some("socks5" | "ss" | "trojan" | "vless" | "vmess" | "hysteria2")
+                    Some("socks5" | "ss" | "trojan" | "vless" | "vmess" | "hysteria2" | "wireguard")
                 ));
                 anyhow::ensure!(
                     proxy["port"]
@@ -97,7 +121,22 @@ impl Engine {
             }
         };
         let raw = meow_config::parse_raw_yaml(&yaml)?;
-        let c = meow_config::rebuild_from_raw(&raw)?;
+        let mut c = meow_config::rebuild_from_raw(&raw)?;
+        // Merge native matchers with the parsed rules in original first-match order.
+        if !geo.is_empty() {
+            let mut parsed = c.rules.into_iter().enumerate();
+            let mut combined = Vec::with_capacity(parsed.len() + geo.len());
+            let mut next = parsed.next();
+            for (position, rule) in geo {
+                while next.as_ref().is_some_and(|(i, _)| *i < position) {
+                    combined.push(next.take().unwrap().1);
+                    next = parsed.next();
+                }
+                combined.push(rule);
+            }
+            combined.extend(next.into_iter().chain(parsed).map(|(_, rule)| rule));
+            c.rules = combined;
+        }
         if matches!(
             cfg.outbound,
             Outbound::Socks5 { .. } | Outbound::Node { .. }
@@ -116,6 +155,10 @@ impl Engine {
         let resolver = meow_dns::Resolver::new_system(meow_trie::DomainTrie::new(), false, true);
         let t = meow_tunnel::Tunnel::new(Arc::new(resolver));
         t.update_routing(c.proxies, c.rules, c.sub_rules, c.dialer_registry);
+        let names = match &cfg.outbound {
+            Outbound::Node { dns_tcp: Some(ip), .. } if global_sniff => Some((*ip, route_names::Names::default())),
+            _ => None,
+        };
         let dns_tcp = match cfg.outbound {
             Outbound::Node { dns_tcp, proxy, .. } if proxy["type"] == "ss" => {
                 ss.insert("upstream".into());
@@ -124,7 +167,8 @@ impl Engine {
             Outbound::Apps { dns_tcp, .. } => Some(dns_tcp),
             _ => None,
         };
-        Ok(Self(t, dns_tcp, ss, sniff, global_sniff))
+        Ok(Self(t, dns_tcp, ss, sniff, global_sniff, rewrite::compile(cfg.rewrites)?,
+            cfg.https.map(https::Https::new).transpose()?, names))
     }
 }
 pub(crate) fn metadata(r: Route, network: Network) -> Metadata {
@@ -152,9 +196,21 @@ async fn udp(
     if tag != 0 {
         m.in_name = format!("app{tag}").into();
     }
+    let resolver = e.7.as_ref().filter(|(ip,_)| *ip == r.target.ip() && r.target.port() == 53);
+    let mut questions = route_names::Questions::default();
+    if r.target.port() != 53 {
+        if let Some(host) = e.7.as_ref().and_then(|(_,names)| names.lookup(r.target.ip())) {
+            m.sniff_host = host.into();
+        }
+    }
     let Some(p) = e.0.inner().resolve_proxy_flow(&mut m).await else {
         return;
     };
+    #[cfg(target_os="macos")]
+    if crate::route_log::enabled() {
+        let source = if m.sniff_host.is_empty() { "unknown" } else { "DNS" };
+        crate::route_log::Flow::new("UDP", &m, source).route(&p.rule_name, p.adapter.name());
+    }
     // Keep the original route decision. Only the configured resolver on the
     // Shadowsocks path uses TCP framing; DIRECT, REJECT and other UDP are unchanged.
     if e.1 == Some(r.target.ip()) && r.target.port() == 53 && e.2.contains(p.adapter.name()) {
@@ -189,6 +245,10 @@ async fn udp(
                 Some(reply)
             };
             if let Ok(Some(answer)) = tokio::time::timeout(Duration::from_secs(6), exchange).await {
+                if let Some((_,names)) = resolver {
+                    questions.sent(&query);
+                    questions.received(&answer, names);
+                }
                 let _ = out.send_to(&answer, &r.target, &r.source);
             }
         }
@@ -210,11 +270,13 @@ async fn udp(
             _ = tokio::time::sleep(Duration::from_secs(60)) => break,
             data = input.recv() => {
                 let Some(data) = data else { break };
+                if resolver.is_some() { questions.sent(&data); }
                 if conn.write_packet(&data, &r.target).await.is_err() { break }
             }
             result = conn.read_packet(&mut buf) => {
                 let Ok((n, peer)) = result else { break };
                 if peer == r.target || peer.ip().is_unspecified() {
+                    if let Some((_,names)) = resolver { questions.received(&buf[..n], names); }
                     let _ = out.send_to(&buf[..n], &r.target, &r.source);
                 }
             }

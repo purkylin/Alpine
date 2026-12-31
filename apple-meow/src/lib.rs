@@ -1,6 +1,8 @@
 #[path = "../../src/apple.rs"]
 mod apple;
 mod proxy;
+#[cfg(target_os = "macos")]
+mod route_log;
 mod stack;
 use proxy::apple_forward;
 mod router {
@@ -9,6 +11,10 @@ mod router {
     #[serde(deny_unknown_fields)]
     pub struct Settings {
         pub outbound: Outbound,
+        #[serde(default)]
+        pub https: Option<crate::proxy::https::Settings>,
+        #[serde(default)]
+        pub rewrites: Vec<crate::proxy::rewrite::Rule>,
     }
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
@@ -39,6 +45,8 @@ mod router {
     pub struct RouteRule {
         #[serde(default)]
         pub kind: String,
+        #[serde(default)]
+        pub geo_path: Option<String>,
         pub cidr: String,
         pub action: Action,
     }
@@ -52,3 +60,4 @@ mod router {
 }
 
 mod imports;
+mod geo;

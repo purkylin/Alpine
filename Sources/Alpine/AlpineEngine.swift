@@ -8,6 +8,21 @@ private final class Sink {
 
 /// Serialize start, push and stop on one queue. The writer executes on Alpine's worker.
 public final class AlpineEngine {
+    /// Opaque local CA record. Only persist in the device-only Keychain.
+    public static func newDebugIdentity() throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        let count = bytes.withUnsafeMutableBufferPointer {
+            alpine_create_debug_identity($0.baseAddress, $0.count)
+        }
+        guard count > 0, count <= bytes.count else { throw Failure.start }
+        return Data(bytes.prefix(count))
+    }
+
+    public static var activeFlows: (tcp: Int, udp: Int) {
+        let counts = alpine_active_flows()
+        return (Int(counts >> 32), Int(counts & 0xffff_ffff))
+    }
+
     public enum Failure: Error { case start, closed }
     private var handle: OpaquePointer?
     private let sink: Sink
@@ -17,21 +32,33 @@ public final class AlpineEngine {
         let context = UInt(bitPattern: Unmanaged.passUnretained(sink).toOpaque())
         handle = configuration.withUnsafeBytes { bytes in
             alpine_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, context) { id, raw, count in
-                guard let raw, let pointer = UnsafeRawPointer(bitPattern: id) else { return false }
-                let sink = Unmanaged<Sink>.fromOpaque(pointer).takeUnretainedValue()
-                var packets = [Data]()
-                var index = 0
-                while index + 2 <= count {
-                    let size = Int(raw[index]) * 256 + Int(raw[index + 1])
-                    index += 2
-                    guard size > 0, index + size <= count else { return false }
-                    packets.append(Data(bytes: raw + index, count: size))
-                    index += size
+                // Drain bridged objects after each batch on the long-lived Rust worker.
+                return autoreleasepool {
+                    guard let raw, let pointer = UnsafeRawPointer(bitPattern: id) else { return false }
+                    let sink = Unmanaged<Sink>.fromOpaque(pointer).takeUnretainedValue()
+                    var packets = [Data]()
+                    var index = 0
+                    while index + 2 <= count {
+                        let size = Int(raw[index]) * 256 + Int(raw[index + 1])
+                        index += 2
+                        guard size > 0, index + size <= count else { return false }
+                        packets.append(Data(bytes: raw + index, count: size))
+                        index += size
+                    }
+                    return index == count && sink.write(packets)
                 }
-                return index == count && sink.write(packets)
             }
         }
         guard handle != nil else { throw Failure.start }
+    }
+
+    /// Build an index in a new temporary file. Publish by atomic rename only.
+    public static func indexGeo(_ data: Data, site: Bool, destination: URL) -> Bool {
+        destination.withUnsafeFileSystemRepresentation { path in
+            data.withUnsafeBytes { raw in
+                alpine_index_geo(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, site, path)
+            }
+        }
     }
 
     public static func frame(_ packets: [Data]) -> Data {
@@ -55,6 +82,18 @@ public final class AlpineEngine {
     }
 
     #if os(macOS)
+    public static func routeLog(enabled: Bool) -> Data {
+        guard enabled else {
+            _ = alpine_route_log(nil, 0)
+            return Data()
+        }
+        var buffer = Data(count: 32768)
+        let count = buffer.withUnsafeMutableBytes {
+            alpine_route_log($0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+        }
+        return buffer.prefix(count)
+    }
+
     /// Update the outbound for future flows without replacing the stack.
     public func reload(configuration: Data) throws {
         guard handle != nil else { throw Failure.closed }

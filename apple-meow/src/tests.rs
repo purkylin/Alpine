@@ -22,7 +22,7 @@ async fn socks_roundtrip(bind: &str, v6: bool) {
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind(bind).await.unwrap();
         let server = listener.local_addr().unwrap();
-        let engine = Engine::configured(Settings {
+        let engine = Engine::configured(Settings { https: None, rewrites: vec![],
             outbound: Outbound::Socks5 {
                 server,
                 rules: vec![],
@@ -110,7 +110,7 @@ fn raw_roundtrip(scoped: bool) {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let engine = std::sync::Arc::new(
-                    Engine::configured(Settings {
+                    Engine::configured(Settings { https: None, rewrites: vec![],
                         outbound: if scoped {Outbound::Apps{
                       proxies:vec![],sniff:vec![2],dns_tcp:"1.1.1.1".parse().unwrap(),
                       rules:vec!["AND,((IN-NAME,app2),(DOMAIN-SUFFIX,example.org),(IP-CIDR,127.0.0.0/8,no-resolve)),DIRECT".into(),"MATCH,REJECT".into()]
@@ -367,4 +367,103 @@ async fn global_domain_rules() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn geo_in_original_order() {
+    use crate::geo::fixture;
+    let (ip, site) = fixture();
+    let config = serde_json::json!({"outbound":{
+      "type":"socks5","server":"127.0.0.1:1080","rules":[
+       {"kind":"DOMAIN","cidr":"direct.example.org","action":"direct"},
+       {"kind":"GEOSITE","cidr":"search","action":"reject","geo_path":site},
+       {"kind":"GEOIP","cidr":"CN","action":"direct","geo_path":ip},
+       {"kind":"MATCH","cidr":"","action":"proxy"}]}});
+    let e = Engine::configured(serde_json::from_value(config.clone()).unwrap()).unwrap();
+    std::fs::remove_file(&ip).unwrap();
+    std::fs::remove_file(&site).unwrap();
+    assert!(Engine::configured(serde_json::from_value(config).unwrap()).is_err());
+    for (host, target, want) in [
+        ("direct.example.org", "192.0.2.1:443", "DIRECT"),
+        ("example.org", "192.0.2.1:443", "REJECT"),
+        ("www.example.org", "198.51.100.1:443", "REJECT"),
+        ("", "192.0.2.1:443", "DIRECT"),
+        ("", "198.51.100.1:443", "upstream"),
+    ] {
+        let mut m = metadata(
+            Route {
+                source: "10.77.0.2:1234".parse().unwrap(),
+                target: target.parse().unwrap(),
+            },
+            Network::Tcp,
+        );
+        m.sniff_host = host.into();
+        assert_eq!(
+            e.0.inner()
+                .resolve_proxy_flow(&mut m)
+                .await
+                .unwrap()
+                .adapter
+                .name(),
+            want
+        );
+    }
+}
+#[test]
+fn script_through_lwip() {
+    let _guard = crate::apple::STACK_TEST.lock().unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let cfg = serde_json::from_value(serde_json::json!({
+                    "outbound":{"type":"direct"},
+                    "rewrites":[{"kind":"requestScript","pattern":"^http://example[.]org/",
+                        "value":"$done({response:{status:200,body:'voldy-ok'}})"}]
+                }))
+                .unwrap();
+                let engine = std::sync::Arc::new(Engine::configured(cfg).unwrap());
+                let (tx, mut rx, shutdown) = super::apple_forward(engine).unwrap();
+                let frame = |ack: Option<u32>, data: &[u8]| {
+                    let tcp = etherparse::PacketBuilder::ipv4([10, 77, 0, 2], [192, 0, 2, 1], 64)
+                        .tcp(4956, 80, if ack.is_some() { 101 } else { 100 }, 32768);
+                    let mut bytes = Vec::new();
+                    match ack {
+                        Some(n) => tcp.ack(n).psh(),
+                        None => tcp.syn(),
+                    }
+                    .write(&mut bytes, data)
+                    .unwrap();
+                    bytes
+                };
+                tx.send(frame(None, &[])).await.unwrap();
+                let syn = rx.recv().await.unwrap();
+                let ack = etherparse::TcpSlice::from_slice(&syn[20..])
+                    .unwrap()
+                    .sequence_number()
+                    .wrapping_add(1);
+                tx.send(frame(
+                    Some(ack),
+                    b"GET /a HTTP/1.1\r\nHost: example.org\r\n\r\n",
+                ))
+                .await
+                .unwrap();
+                let mut result = Vec::new();
+                while !result.ends_with(b"voldy-ok") {
+                    let packet = rx.recv().await.unwrap();
+                    result.extend_from_slice(
+                        etherparse::TcpSlice::from_slice(&packet[20..])
+                            .unwrap()
+                            .payload(),
+                    );
+                }
+                assert!(result.starts_with(b"HTTP/1.1 200"));
+                drop(rx);
+                shutdown.await;
+            })
+            .await
+            .unwrap()
+        })
 }

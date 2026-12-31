@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 export MACOSX_DEPLOYMENT_TARGET=14.0
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="--target=arm64-apple-ios17.0-simulator -isysroot $(xcrun --sdk iphonesimulator --show-sdk-path)"
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--target=arm64-apple-ios17.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path)"
 for target in aarch64-apple-darwin aarch64-apple-ios-sim aarch64-apple-ios; do
     cargo build --manifest-path apple-meow/Cargo.toml --locked --release --lib --target "$target"
 done

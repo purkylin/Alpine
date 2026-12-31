@@ -2,6 +2,31 @@ use super::*;
 use futures::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// A single lwIP stack runs in the process. Read both counts in one snapshot.
+static LIVE_FLOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const TCP_UNIT: u64 = 1 << 32;
+const UDP_UNIT: u64 = 1;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alpine_active_flows() -> u64 {
+    LIVE_FLOWS.load(Ordering::Relaxed)
+}
+
+struct ActiveFlow(u64);
+
+impl ActiveFlow {
+    fn new(unit: u64) -> Self {
+        LIVE_FLOWS.fetch_add(unit, Ordering::Relaxed);
+        Self(unit)
+    }
+}
+
+impl Drop for ActiveFlow {
+    fn drop(&mut self) {
+        LIVE_FLOWS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 type Owners = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<(bool, Route), (u16, std::time::Instant)>>,
 >;
@@ -42,6 +67,23 @@ fn unpack(pkt: &[u8]) -> Option<(bool, Route, u16, bool)> {
         tag,
         record,
     ))
+}
+
+// Only a domain proxy rule may replace the original TCP dial address.
+// Run before adding cached DNS hints, which can alias unrelated sites.
+async fn select_dial_host(e: &Engine, m: &mut Metadata) {
+    if !e.4 || !m.host.is_empty() || !valid_domain(&m.sniff_host)
+        || m.sniff_host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return;
+    }
+    if let Some(route) = e.0.inner().resolve_proxy(m).await {
+        if route.adapter.name() == "upstream"
+            && matches!(route.rule_name.as_str(), "Domain" | "DomainSuffix" | "GeoSite")
+        {
+            m.host = m.sniff_host.clone();
+        }
+    }
 }
 
 async fn inspect(
@@ -202,11 +244,35 @@ pub(crate) fn apple_forward(
                                 let tag=if scoped{let Some((tag,_))=owners.lock().unwrap().remove(&(true,r)) else{continue}; tag}else{0};
                                 let e=engine.clone();
                                 tasks.spawn(async move {
+                                    let _active = ActiveFlow::new(TCP_UNIT);
                                     let mut m=metadata(r,Network::Tcp);
                                     let mut prefix=Vec::new();
                                     if tag!=0 {m.in_name=format!("app{tag}").into();}
-                                    if e.4 || e.3.as_ref().is_some_and(|ids|ids.contains(&tag)){inspect(&mut stream,&mut m,&mut prefix).await}
-                                    meow_tunnel::tcp::handle_tcp_stream(e.0.inner(),&mut stream,m,&mut prefix).await;
+                                    if (m.dst_port==443 && e.6.is_some()) || (!e.5.is_empty() && m.dst_port==80) || e.4 || e.3.as_ref().is_some_and(|ids|ids.contains(&tag)){inspect(&mut stream,&mut m,&mut prefix).await}
+                                    if m.dst_port==443 && prefix.first()==Some(&0x16) && e.6.as_ref().is_some_and(|tls|tls.includes(&m.sniff_host)) {
+                                        let _=https::accept(e,stream,m,prefix).await;
+                                    } else if m.dst_port==80 && rewrite::matches(&e.5,&prefix) {
+                                        rewrite::serve(e,stream,m,prefix).await;
+                                    } else {
+                                        #[cfg(target_os="macos")]
+                                        let source = if m.sniff_host.is_empty() {"DNS"} else if prefix.first()==Some(&0x16) {"TLS"} else {"HTTP"};
+                                        select_dial_host(&e, &mut m).await;
+                                        // DNS hints are only for routing, never for HTTPS interception.
+                                        if m.sniff_host.is_empty() && m.dst_port != 53 {
+                                            if let Some(name) = e.7.as_ref().and_then(|(_,names)| names.lookup(target.ip())) {
+                                                m.sniff_host = name.into();
+                                            }
+                                        }
+                                        #[cfg(target_os="macos")]
+                                        if crate::route_log::enabled() {
+                                            use tracing::instrument::WithSubscriber;
+                                            let trace=crate::route_log::Flow::new("TCP",&m,if m.sniff_host.is_empty() {"unknown"} else {source});
+                                            trace.note("accepted");
+                                            meow_tunnel::tcp::handle_tcp_stream(e.0.inner(),&mut stream,m,&mut prefix).with_subscriber(trace).await;
+                                            return;
+                                        }
+                                        meow_tunnel::tcp::handle_tcp_stream(e.0.inner(),&mut stream,m,&mut prefix).await;
+                                    }
                                 });
                             }
                             datagram = reader.recv_from()=>{
@@ -217,7 +283,11 @@ pub(crate) fn apple_forward(
                                     if flows.len()>=512 {continue}
                                     let (s,recv)=mpsc::channel(16);
                                     flows.insert((r,tag),s);
-                                    tasks.spawn(udp(engine.clone(),tag,r,recv,writer.clone()));
+                                    let relay = udp(engine.clone(),tag,r,recv,writer.clone());
+                                    tasks.spawn(async move {
+                                        let _active = ActiveFlow::new(UDP_UNIT);
+                                        relay.await
+                                    });
                                 }
                                 let _=flows[&(r,tag)].try_send(packet);
                             }
@@ -293,4 +363,33 @@ fn live_switch_keeps_stack_and_checks_new_flows() {
     assert!(!send(45003));
     assert!(send(45001));
     unsafe { alpine_stop(h) };
+}
+
+#[tokio::test]
+async fn domain_proxy_dials_by_name_only_for_matched_hosts() {
+    let e = Engine::configured(serde_json::from_value(serde_json::json!({"outbound":{
+        "type":"socks5","server":"127.0.0.1:1080","rules":[
+            {"kind":"DOMAIN","cidr":"local.example.org","action":"direct"},
+            {"kind":"DOMAIN","cidr":"example.net","action":"proxy"},
+            {"kind":"DOMAIN-SUFFIX","cidr":"example.org","action":"proxy"},
+            {"kind":"MATCH","cidr":"","action":"proxy"}
+        ]}})).unwrap()).unwrap();
+    let r = Route {
+        source: "10.77.0.2:2345".parse().unwrap(),
+        target: "192.0.2.1:443".parse().unwrap(),
+    };
+    for (host, expected) in [
+        ("local.example.org", ""),
+        ("example.net", "example.net"),
+        ("www.example.org", "www.example.org"),
+        ("bad/name.example.org", ""),
+        ("other.example", ""),
+        ("", ""),
+    ] {
+        let mut m = metadata(r, Network::Tcp);
+        m.sniff_host = host.into();
+        select_dial_host(&e, &mut m).await;
+        assert_eq!(m.host, expected, "{host}");
+        assert_eq!(m.dst_ip, Some(r.target.ip()));
+    }
 }
