@@ -1,7 +1,11 @@
 name: Release Alpine
 on:
-  push:
-    tags: ['r[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -13,10 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check version
+        env:
+          version: ${{ inputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#r}"
           if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Expected a release tag such as r1.0.0."
+            echo "::error::Enter a version such as 1.0.0 without a prefix."
             exit 1
           fi
           existing=$(git ls-remote --tags origin "refs/tags/$version")
