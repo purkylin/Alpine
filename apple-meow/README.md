@@ -1,29 +1,54 @@
-# KingProxy Apple core
+# Alpine for Apple platforms
 
-Apple builds use this crate. The root Cargo project remains a separate experimental CLI.
-Run `bash scripts/apple.sh` from the Alpine root to produce the XCFramework for arm64 iOS, Simulator and macOS.
-Run `cargo test --manifest-path apple-meow/Cargo.toml --locked` for the macOS bridge and proxy tests.
+This crate implements the packet engine used by the [Alpine Swift package](../README.md).
+The [Swift wrapper](../Sources/Alpine/AlpineEngine.swift) calls the
+[C interface](../include/AlpineFFI.h). The host supplies raw IP packets
+and writes replies back to the tunnel. Inside the engine, meow-lwIP handles
+the IP stack and meow-tunnel forwards TCP streams and UDP datagrams.
 
-The shared Apple FFI and meow-lwip stack adapt Network Extension packet batches to streams
-and datagrams. meow-config 0.33.1 constructs the proxy table and MATCH rule.
-meow-tunnel handles TCP relay and UDP policy selection and dialing. UDP replies return through lwIP. Only one stack can run in a process. Stop waits for core teardown before allowing restart. It does not open a system TUN or start a dashboard.
+## Packet flow and lifetime
 
-The Swift entry point accepts a single outbound. Supported forms are
-`{"outbound":{"type":"socks5","server":"127.0.0.1:7890"}}`,
-`{"outbound":{"type":"direct"}}` and `{"outbound":{"type":"reject"}}`.
-Use an IP literal for the server. Arbitrary Clash profiles and DNS interception
-are outside this bridge's current configuration interface.
+1. Start one engine per process. Serialize startup, input, and shutdown on one queue.
+2. Use `AlpineEngine.frame(_:)` to encode a batch. Each packet starts with a
+   two-byte, big-endian length. The helper skips empty packets and packets
+   larger than 1,500 bytes.
+3. Call `push(_:)` with the framed bytes. If the engine consumes only a prefix,
+   keep the suffix and retry it later. A zero return means no progress.
+4. The writer receives decoded packets synchronously on a Rust worker thread.
+   Return promptly. Calling `stop()` from the writer can deadlock because
+   shutdown waits for that worker to exit.
+5. Stop the engine on its owning queue before starting another session.
+
+## Routing examples
+
+Pass UTF-8 JSON to `AlpineEngine(configuration:write:)`. The following example
+sends traffic through a local SOCKS5 proxy, except for two private networks.
+
+```json
+{
+  "outbound": {
+    "type": "socks5",
+    "server": "127.0.0.1:1080",
+    "rules": [
+      { "cidr": "192.168.0.0/16", "action": "direct" },
+      { "cidr": "10.0.0.0/8", "action": "reject" }
+    ]
+  }
+}
+```
+
+For a single policy without a proxy, use `{"outbound":{"type":"direct"}}`
+or `{"outbound":{"type":"reject"}}`.
 
 ## Provider imports
 
-The Apple bridge also accepts a single `node` outbound with a structured `proxy` map
-and optional CIDR rules. The map may use a hostname, an IPv4 literal, or an unbracketed
-IPv6 literal with a separate numeric port. SOCKS5, Shadowsocks, Trojan, VMess and VLESS
-are enabled. Only pass validated proxy fields to the engine.
+`AlpineEngine.parseNodes(_:)` returns optional JSON data containing node maps.
+Validate each map before passing it as the `proxy` field of a `node` outbound.
+Use a hostname, IPv4 address, or unbracketed IPv6 address in `server` and a
+separate numeric `port`. Imported maps may contain credentials. Keep raw
+results out of logs and persistent storage.
 
-`AlpineEngine.parseNodes` accepts at most 1 MiB and returns JSON node maps (including
-credentials) for the host to validate. Do not log or persist the raw result. YAML is
-parsed through meow-config's public subscription API. Its link parser is crate-private.
-The copy in `src/vendor/provider_payload.rs` is pinned to meow-config 0.33.1 with the
-local changes documented in the file header. Review it alongside the upstream source
-when upgrading. See `src/vendor/meow-rs.LICENSE`.
+YAML parsing uses the public subscription API in meow-config. The
+[vendored link parser](src/vendor/provider_payload.rs) tracks meow-config
+0.33.1. Review the local changes described in its header when upgrading.
+See the [upstream license](src/vendor/meow-rs.LICENSE).
