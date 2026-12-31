@@ -1,0 +1,51 @@
+name: Release Alpine
+on:
+  push:
+    tags: ['build-*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version
+        run: |
+          version="${GITHUB_REF_NAME#build-}"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test -z "$(git ls-remote --tags origin "refs/tags/$version")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install build tools
+        run: |
+          test "$(uname -m)" = arm64
+          command -v protoc || brew install protobuf
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
+      - name: Build compact static libraries
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_PROFILE_RELEASE_STRIP: debuginfo
+          CFLAGS: -Os -g0
+          CXXFLAGS: -Os -g0
+        run: bash scripts/apple.sh
+      - name: Package and check Swift wrapper
+        run: |
+          bash scripts/package-release.sh "$VERSION" "$GITHUB_REPOSITORY"
+      - name: Publish versioned manifest and binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Package.swift
+          git commit -m "Publish Alpine $VERSION"
+          git tag "$VERSION"
+          git push origin "refs/tags/$VERSION"
+          gh release create "$VERSION" Artifacts/AlpineFFI.xcframework.zip --verify-tag --title "Alpine $VERSION" --notes "Swift Package for arm64 iOS, iOS Simulator and macOS."

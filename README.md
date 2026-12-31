@@ -215,3 +215,15 @@ target/release/examples/bench 1000 8 32 10
 参数依次为连接数、单个收发缓冲 KiB、每轮总回显 MiB、轮数。每条连接至少传输两倍缓冲容量。[结果表](RESULTS.md) 每组独立运行 5 次取中位数，每次 128 MiB。峰值 RSS 来自 macOS time -l，释放后 RSS 来自 ps。[十轮内存记录](memory.txt) 另以每轮 32 MiB 采集，heap_used 为 malloc_zone_statistics 的在用字节。
 
 两端均在同一线程，内存 IPv4 链路 MTU 1500。预建指定目标地址的监听 socket，最多 250 个目标 IP，共用 443 端口。未实现任意 SYN 动态建流。禁用 Nagle 和延迟 ACK，无外部网络延迟或丢包。回显吞吐只计一次有效载荷，含逐字节校验，不计建连及关闭。客户端到 TIME_WAIT、服务端到 CLOSED 后销毁整个测试实例。RSS 包含两端和包队列，不能直接推算 iOS 扩展占用或公网速度。
+
+## Swift Package releases
+
+Push main, then run `git tag build-1.0.0 && git push origin build-1.0.0`
+with a fresh semantic version. GitHub Actions builds the three arm64 slices,
+strips debug and local symbols, and publishes a checksummed ZIP. Wait for
+the release to finish before selecting version `1.0.0` in Xcode. Use the
+repository URL and the Alpine product. Do not select the build tag or main.
+
+The version tag points to a generated manifest commit. The main branch
+keeps the local artifact path for development with `bash scripts/apple.sh`.
+Only run `scripts/package-release.sh` in a disposable checkout.
