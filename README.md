@@ -80,15 +80,11 @@ cargo run --locked --bin alpine -- examples/direct.json
 
 ## Publish a release
 
-From the commit you want to release, push a fresh build tag. For example,
+Open [Release Alpine](https://github.com/purkylin/Alpine/actions/workflows/release.yml)
+and click **Run workflow**. Select the branch, enter an unused version such
+as `1.0.0` without a prefix, and click **Run workflow** to start the build.
 
-```sh
-git tag build-1.0.0
-git push origin build-1.0.0
-```
-
-The [release workflow](.github/workflows/release.yml) builds all three slices,
-strips debug and local symbols, and packages the XCFramework. It creates a
-separate commit with the download URL and checksum, tags it `1.0.0`, and
-uploads the ZIP to GitHub Releases. Wait for the upload to finish before
-selecting `1.0.0` in Xcode. The `build-1.0.0` tag only triggers the workflow.
+The workflow builds all three slices, strips debug and local symbols, and
+packages the XCFramework. It tags a separate commit containing the download
+URL and checksum with the version you entered, then uploads the ZIP to GitHub
+Releases. Wait for the upload to finish before selecting that version in Xcode.
